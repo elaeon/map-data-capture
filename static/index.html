@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Captura en mapa</title>
+<link rel="icon" href="data:,">
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.4.1/dist/MarkerCluster.css">
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.4.1/dist/MarkerCluster.Default.css">
+<script src="https://unpkg.com/leaflet.markercluster@1.4.1/dist/leaflet.markercluster.js"></script>
+
+<style>
+html, body, #map { height: 100%; margin: 0; }
+body { font: 14px system-ui, sans-serif; color: #222; }
+#map.can-capture { cursor: crosshair; }
+
+#panel { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 1000;
+	display: flex; align-items: center; gap: 10px; padding: 8px 12px; white-space: nowrap;
+	background: #fff; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,.35); }
+#panel select { font: inherit; font-weight: 600; padding: 4px 6px; }
+#panel button { font: inherit; padding: 4px 8px; cursor: pointer; }
+#edit[aria-pressed="true"] { background: #0b6efd; border-color: #0b6efd; color: #fff; }
+
+#toast { position: absolute; bottom: 30px; left: 50%; transform: translateX(-50%); z-index: 1000;
+	padding: 8px 14px; border-radius: 8px; background: #222; color: #fff; }
+#toast.error { background: #b3261e; }
+#toast button { margin-left: 10px; border: 0; background: none; color: #8ec5ff; font: inherit; cursor: pointer; }
+#toast [hidden], #toast[hidden] { display: none; }
+
+/* Hollow ring, so the captured object stays visible underneath. */
+.point { box-sizing: border-box; border: 3px solid var(--color); border-radius: 50%;
+	box-shadow: 0 0 0 1px #000, inset 0 0 0 1px #000; }
+.popup { display: grid; gap: 8px; min-width: 190px; }
+.popup input { font: inherit; padding: 5px; }
+.popup .row { display: flex; justify-content: space-between; align-items: center; }
+.popup button { color: #b3261e; background: none; border: 0; font: inherit; cursor: pointer; padding: 0; }
+.tile { overflow: hidden; }
+.tile img { position: absolute; max-width: none; }
+
+</style>
+</head>
+
+<body>
+<div id="map"></div>
+<div id="panel">
+	<select id="kind" aria-label="Tipo de punto"></select>
+	<span id="count"></span>
+	<button id="google" title="Abrir esta misma vista en Google Maps (tecla G)">Google Maps</button>
+	<button id="edit"></button>
+</div>
+<div id="toast" role="status" hidden><span></span><button>Deshacer</button></div>
+
+<script>
+const CAPTURE_ZOOM = 17;  // below this a click is not precise enough
+const NEW_KIND = '\u0000new';
+const COLORS = ['#ffd600', '#00e5ff', '#ff4081', '#76ff03', '#ff9100', '#e040fb'];
+const $ = (sel) => document.querySelector(sel);
+
+
+// --- Base maps ---
+
+// Imagery resolution varies by area. Where a tile does not exist, enlarge the one from
+// the zoom level above instead of leaving a hole.
+const FallbackLayer = L.GridLayer.extend({
+	initialize(url, options) {
+		this._url = url;
+		L.GridLayer.prototype.initialize.call(this, options);
+	},
+	createTile({ x, y, z }, done) {
+		const tile = L.DomUtil.create('div', 'tile');
+		const img = L.DomUtil.create('img', '', tile);
+		img.alt = '';
+		let up = 0;
+		const load = () => {
+			const n = 2 ** up;
+			img.style.width = img.style.height = `${256 * n}px`;
+			img.style.left = `${-256 * (x % n)}px`;
+			img.style.top = `${-256 * (y % n)}px`;
+			img.src = L.Util.template(this._url, { x: Math.floor(x / n), y: Math.floor(y / n), z: z - up });
+		};
+		img.onload = () => done(null, tile);
+		img.onerror = () => {
+			if (up < 4 && z - up > 0) { up++; load(); }
+			else { img.remove(); done(new Error('tile unavailable'), tile); }
+		};
+		load();
+		return tile;
+	}
+});
+
+const esri = (host, service, options) => new FallbackLayer(
+	`https://${host}/rest/services/${service}/MapServer/tile/{z}/{y}/{x}?blankTile=false`,
+	{ maxZoom: 21, maxNativeZoom: 19, attribution: 'Esri, Maxar, Earthstar Geographics', ...options }
+);
+const ARCGIS = 'server.arcgisonline.com/ArcGIS';
+
+const baseMaps = {
+	'Satélite (Esri)': esri(ARCGIS, 'World_Imagery'),
+	'Satélite, otra fecha (Esri Clarity)': esri('clarity.maptiles.arcgis.com/arcgis', 'World_Imagery'),
+	'Calles (OpenStreetMap)': L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+		maxZoom: 21, maxNativeZoom: 19,
+		attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+	})
+};
+const labels = L.layerGroup([
+	esri(ARCGIS, 'Reference/World_Transportation', { zIndex: 2 }),
+	esri(ARCGIS, 'Reference/World_Boundaries_and_Places', { zIndex: 3 })
+]);
+
+const saved = JSON.parse(localStorage.getItem('view') || 'null')
+	|| { center: [21.5042, -104.8946], zoom: 18 };
+let baseName = baseMaps[saved.base] ? saved.base : Object.keys(baseMaps)[0];
+
+const map = L.map('map', {
+	center: saved.center,
+	zoom: saved.zoom,
+	doubleClickZoom: false,  // a double click would capture two points
+	layers: [baseMaps[baseName], labels]
+});
+L.control.layers(baseMaps, { 'Nombres de calles': labels }).addTo(map);
+L.control.scale({ imperial: false }).addTo(map);
+
+function onViewChange() {
+	const { lat, lng } = map.getCenter();
+	localStorage.setItem('view', JSON.stringify({ center: [lat, lng], zoom: map.getZoom(), base: baseName }));
+	$('#map').classList.toggle('can-capture', editing && map.getZoom() >= CAPTURE_ZOOM);
+}
+map.on('moveend', onViewChange);
+map.on('baselayerchange', (e) => { baseName = e.name; onViewChange(); });
+
+
+// --- Server and messages ---
+
+async function api(method, path, body) {
+	const resp = await fetch(`/api/points${path}`, {
+		method,
+		headers: { 'Content-Type': 'application/json' },
+		body: body && JSON.stringify(body)
+	});
+	if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
+	return resp.status === 204 ? null : resp.json();
+}
+
+let toastTimer;
+function toast(text, { error = false, undo = false } = {}) {
+	$('#toast span').textContent = text;
+	$('#toast button').hidden = !undo;
+	$('#toast').classList.toggle('error', error);
+	$('#toast').hidden = false;
+	clearTimeout(toastTimer);
+	toastTimer = setTimeout(() => { $('#toast').hidden = true; }, error ? 8000 : 4000);
+}
+const fail = (action, err) => toast(`No se pudo ${action}: ${err.message}`, { error: true });
+
+
+// --- Kinds ---
+
+const kinds = [];
+const kindSelect = $('#kind');
+let kind = localStorage.getItem('kind') || 'tope';
+
+function addKind(name) {
+	if (!kinds.includes(name)) kinds.push(name);
+}
+function selectKind(name) {
+	addKind(name);
+	kind = name;
+	localStorage.setItem('kind', name);
+	kindSelect.replaceChildren(
+		...kinds.map(k => new Option(k, k, false, k === kind)),
+		new Option('+ Nuevo tipo…', NEW_KIND)
+	);
+	updateCount();
+}
+kindSelect.addEventListener('change', () => {
+	const name = kindSelect.value === NEW_KIND
+		? (prompt('Nombre del nuevo tipo (por ejemplo: bache)') || '').trim().toLowerCase().slice(0, 50)
+		: kindSelect.value;
+	selectKind(name || kind);
+	kindSelect.blur();
+});
+
+
+// --- Points ---
+
+const markers = new Map();  // id -> marker
+const captured = [];        // ids captured in this session, for undo
+const cluster = L.markerClusterGroup({ maxClusterRadius: 60, disableClusteringAtZoom: 16 }).addTo(map);
+
+function updateCount() {
+	let n = 0;
+	for (const m of markers.values()) if (m.point.kind === kind) n++;
+	$('#count').textContent = `${n} guardados`;
+}
+
+function makeMarker(point) {
+	addKind(point.kind);
+	const marker = L.marker([point.lat, point.lng], {
+		title: point.kind,
+		icon: L.divIcon({ className: 'point', iconSize: [20, 20] })
+	});
+	marker.point = point;
+	marker.on('add', () => {
+		marker.getElement().style.setProperty('--color', COLORS[kinds.indexOf(point.kind) % COLORS.length]);
+		setDraggable(marker);
+	});
+	marker.on('dragend', async () => {
+		const { lat, lng } = marker.getLatLng();
+		if (await update(marker, { lat, lng })) toast('Posición corregida');
+		else marker.setLatLng([marker.point.lat, marker.point.lng]);
+	});
+	marker.bindPopup(() => popupContent(marker));
+	marker.on('popupclose', () => {
+		const note = marker.noteInput.value.trim();
+		if (markers.has(marker.point.id) && note !== marker.point.note) update(marker, { note });
+	});
+	markers.set(point.id, marker);
+	return marker;
+}
+
+async function update(marker, changes) {
+	const { lat, lng, note } = { ...marker.point, ...changes };
+	try {
+		marker.point = await api('PUT', `/${marker.point.id}`, { lat, lng, note });
+		return true;
+	} catch (err) {
+		fail('guardar el cambio', err);
+		return false;
+	}
+}
+
+async function remove(id) {
+	try {
+		await api('DELETE', `/${id}`);
+	} catch (err) {
+		fail('borrar', err);
+		return false;
+	}
+	const marker = markers.get(id);
+	markers.delete(id);
+	cluster.removeLayer(marker);
+	updateCount();
+	return true;
+}
+
+function popupContent(marker) {
+	const { id, kind, lat, lng, note } = marker.point;
+	const el = L.DomUtil.create('form', 'popup');
+	el.innerHTML = `
+		<strong></strong>
+		<input placeholder="${editing ? 'Nota (opcional)' : 'Sin nota'}" aria-label="Nota" ${editing ? '' : 'readonly'}>
+		<span>${lat.toFixed(6)}, ${lng.toFixed(6)}</span>
+		<div class="row">
+			<a target="_blank" rel="noopener" href="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${lat},${lng}">Street View</a>
+			${editing ? '<button type="button">Borrar</button>' : ''}
+		</div>`;
+	el.querySelector('strong').textContent = `${kind} #${id}`;
+	marker.noteInput = el.querySelector('input');
+	marker.noteInput.value = note;
+	el.addEventListener('submit', (e) => { e.preventDefault(); marker.closePopup(); });
+	el.querySelector('button')?.addEventListener('click', async () => {
+		if (await remove(id)) toast('Punto borrado');
+	});
+	return el;
+}
+
+async function undo() {
+	if (!editing) return;
+	while (captured.length && !markers.has(captured.at(-1))) captured.pop();
+	if (captured.length && await remove(captured.at(-1))) toast('Captura deshecha');
+}
+$('#toast button').addEventListener('click', undo);
+document.addEventListener('keydown', (e) => {
+	if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && !e.target.matches('input')) {
+		e.preventDefault();
+		undo();
+	}
+});
+
+
+// --- Capture ---
+
+// A click that only closes a popup must not capture a point.
+let popupJustClosed = false;
+map.on('popupclose', () => {
+	popupJustClosed = true;
+	setTimeout(() => { popupJustClosed = false; });
+});
+
+map.on('click', async (e) => {
+	if (popupJustClosed || !editing) return;
+	if (map.getZoom() < CAPTURE_ZOOM) { toast('Acércate más para capturar con precisión'); return; }
+	const { lat, lng } = e.latlng.wrap();
+	try {
+		const point = await api('POST', '', { kind, lat, lng, map: baseName, zoom: map.getZoom() });
+		cluster.addLayer(makeMarker(point));
+		captured.push(point.id);
+		updateCount();
+		toast(`${point.kind} #${point.id} guardado`, { undo: true });
+	} catch (err) { fail('guardar', err); }
+});
+
+
+// --- Google Maps ---
+
+// Opened in its own window: Google's terms do not allow its map next to another provider's
+// inside the same application.
+function openGoogleMaps() {
+	const { lat, lng } = map.getCenter().wrap();
+	const w = Math.round(screen.availWidth / 2);
+	window.open(
+		`https://www.google.com/maps/@?api=1&map_action=map&center=${lat},${lng}&zoom=${map.getZoom()}&basemap=satellite`,
+		'_blank',  // Google isolates its window, so it cannot be reused
+		`popup,width=${w},height=${screen.availHeight},left=${w},top=0`
+	);
+}
+$('#google').addEventListener('click', openGoogleMaps);
+document.addEventListener('keydown', (e) => {
+	if (e.key.toLowerCase() === 'g' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.target.matches('input, select')) openGoogleMaps();
+});
+
+
+// --- Edit mode ---
+
+// When off, the map is read-only: no capture, dragging, notes or deleting.
+let editing = localStorage.getItem('editing') !== 'false';
+
+function setDraggable(marker) {
+	if (marker.dragging) editing ? marker.dragging.enable() : marker.dragging.disable();
+}
+
+function setEditing(on) {
+	editing = on;
+	localStorage.setItem('editing', on);
+	const button = $('#edit');
+	button.textContent = on ? 'Edición activada' : 'Edición desactivada';
+	button.setAttribute('aria-pressed', on);
+	map.closePopup();
+	markers.forEach(setDraggable);
+	onViewChange();
+}
+$('#edit').addEventListener('click', () => setEditing(!editing));
+
+
+// --- Init ---
+
+addKind('tope');
+selectKind(kind);
+setEditing(editing);
+api('GET', '')
+	.then(points => {
+		cluster.addLayers(points.filter(p => !markers.has(p.id)).map(makeMarker));
+		selectKind(kind);
+	})
+	.catch(err => fail('cargar los puntos', err));
+</script>
+</body>
+</html>

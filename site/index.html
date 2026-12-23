@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="es-MX">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mapa de topes</title>
+<meta name="description" content="Mapa de consulta de topes y otros objetos viales localizados sobre imagen satelital.">
+<link rel="canonical" href="https://elaeon.github.io/map-data-capture/">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="es_MX">
+<meta property="og:url" content="https://elaeon.github.io/map-data-capture/">
+<meta property="og:title" content="Mapa de topes">
+<meta property="og:description" content="Mapa de consulta de topes y otros objetos viales localizados sobre imagen satelital.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='11' fill='none' stroke='%23000' stroke-width='8'/%3E%3Ccircle cx='16' cy='16' r='11' fill='none' stroke='%23ffd600' stroke-width='5'/%3E%3C/svg%3E">
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.4.1/dist/MarkerCluster.css">
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.4.1/dist/MarkerCluster.Default.css">
+<script src="https://unpkg.com/leaflet.markercluster@1.4.1/dist/leaflet.markercluster.js"></script>
+<script src="https://unpkg.com/papaparse@5.4.1/papaparse.min.js" integrity="sha256-uOhwxdKyl3LxDJ+pppPIuJaqyFQO1nAePMYwTGg/69s=" crossorigin=""></script>
+
+<style>
+html, body { height: 100%; margin: 0; }
+body { display: flex; flex-direction: column; font: 14px system-ui, sans-serif; color: #222; }
+#map { flex: 1; min-height: 0; }
+
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 12px; background: #fff; }
+h1 { margin: 0; font-size: 16px; }
+header select { font: inherit; padding: 4px 6px; max-width: 45vw; }
+#count { font-weight: 600; }
+#updated { color: #595959; }
+header a { margin-left: auto; }
+.error { color: #b3261e; }
+
+/* Hollow ring, so the captured object stays visible underneath. */
+.point { box-sizing: border-box; border: 3px solid var(--color); border-radius: 50%;
+	box-shadow: 0 0 0 1px #000, inset 0 0 0 1px #000; }
+.popup { display: grid; gap: 8px; min-width: 190px; }
+.popup .row { display: flex; justify-content: space-between; gap: 12px; }
+.tile { overflow: hidden; }
+.tile img { position: absolute; max-width: none; }
+</style>
+</head>
+
+<body>
+<header>
+	<h1>Mapa de topes</h1>
+	<label>Tipo <select id="kind"></select></label>
+	<label>Nota <select id="note"></select></label>
+	<span id="count" role="status">Cargando…</span>
+	<span id="updated"></span>
+	<a href="points.csv" download>Descargar CSV</a>
+</header>
+<div id="map"></div>
+
+<script>
+// Read-only map. The data is points.csv, written by:
+//   uv run scripts/points.py export site/points.csv
+const COLORS = ['#ffd600', '#00e5ff', '#ff4081', '#76ff03', '#ff9100', '#e040fb'];
+const COLUMNS = ['id', 'kind', 'lat', 'lng', 'note', 'created_at'];
+const ALL = '\u0000all';
+const $ = (sel) => document.querySelector(sel);
+
+
+// --- Base maps (same as the editor, static/index.html) ---
+
+// Imagery resolution varies by area. Where a tile does not exist, enlarge the one from
+// the zoom level above instead of leaving a hole.
+const FallbackLayer = L.GridLayer.extend({
+	initialize(url, options) {
+		this._url = url;
+		L.GridLayer.prototype.initialize.call(this, options);
+	},
+	createTile({ x, y, z }, done) {
+		const tile = L.DomUtil.create('div', 'tile');
+		const img = L.DomUtil.create('img', '', tile);
+		img.alt = '';
+		let up = 0;
+		const load = () => {
+			const n = 2 ** up;
+			img.style.width = img.style.height = `${256 * n}px`;
+			img.style.left = `${-256 * (x % n)}px`;
+			img.style.top = `${-256 * (y % n)}px`;
+			img.src = L.Util.template(this._url, { x: Math.floor(x / n), y: Math.floor(y / n), z: z - up });
+		};
+		img.onload = () => done(null, tile);
+		img.onerror = () => {
+			if (up < 4 && z - up > 0) { up++; load(); }
+			else { img.remove(); done(new Error('tile unavailable'), tile); }
+		};
+		load();
+		return tile;
+	}
+});
+
+const esri = (host, service, options) => new FallbackLayer(
+	`https://${host}/rest/services/${service}/MapServer/tile/{z}/{y}/{x}?blankTile=false`,
+	{ maxZoom: 21, maxNativeZoom: 19, attribution: 'Esri, Maxar, Earthstar Geographics', ...options }
+);
+const ARCGIS = 'server.arcgisonline.com/ArcGIS';
+
+const baseMaps = {
+	'Satélite (Esri)': esri(ARCGIS, 'World_Imagery'),
+	'Satélite, otra fecha (Esri Clarity)': esri('clarity.maptiles.arcgis.com/arcgis', 'World_Imagery'),
+	'Calles (OpenStreetMap)': L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+		maxZoom: 21, maxNativeZoom: 19,
+		attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+	})
+};
+const labels = L.layerGroup([
+	esri(ARCGIS, 'Reference/World_Transportation', { zIndex: 2 }),
+	esri(ARCGIS, 'Reference/World_Boundaries_and_Places', { zIndex: 3 })
+]);
+
+const map = L.map('map', { center: [19.33, -99.16], zoom: 13, layers: [baseMaps['Satélite (Esri)'], labels] });
+L.control.layers(baseMaps, { 'Nombres de calles': labels }).addTo(map);
+L.control.scale({ imperial: false }).addTo(map);
+const cluster = L.markerClusterGroup({ maxClusterRadius: 60, disableClusteringAtZoom: 16 }).addTo(map);
+
+
+// --- Points ---
+
+let markers = [];
+let kinds = [];
+
+async function loadPoints() {
+	const resp = await fetch('points.csv', { cache: 'no-cache' });
+	if (!resp.ok) throw new Error(`points.csv: ${resp.status} ${resp.statusText}`);
+	const { data, meta } = Papa.parse(await resp.text(), { header: true, skipEmptyLines: true });
+	const missing = COLUMNS.filter(c => !meta.fields?.includes(c));
+	if (missing.length) throw new Error(`faltan columnas en points.csv: ${missing.join(', ')}`);
+	return data.map(r => ({ ...r, lat: parseFloat(r.lat), lng: parseFloat(r.lng), note: (r.note ?? '').trim() }))
+		.filter(p => Number.isFinite(p.lat) && Number.isFinite(p.lng));
+}
+
+function makeMarker(point) {
+	const marker = L.marker([point.lat, point.lng], {
+		title: point.kind,
+		icon: L.divIcon({ className: 'point', iconSize: [20, 20] })
+	});
+	marker.point = point;
+	marker.on('add', () => {
+		marker.getElement().style.setProperty('--color', COLORS[kinds.indexOf(point.kind) % COLORS.length]);
+	});
+	return marker.bindPopup(() => popupContent(point));
+}
+
+const formatDate = (iso) => {
+	const date = new Date(iso);
+	return isNaN(date) ? '' : date.toLocaleDateString('es-MX', { dateStyle: 'medium' });
+};
+
+function popupContent({ id, kind, lat, lng, note, created_at }) {
+	const el = L.DomUtil.create('div', 'popup');
+	el.innerHTML = `
+		<strong></strong>
+		<span class="note"></span>
+		<span>${lat.toFixed(6)}, ${lng.toFixed(6)}</span>
+		<span class="date"></span>
+		<div class="row">
+			<a target="_blank" rel="noopener" href="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${lat},${lng}">Street View</a>
+			<a target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${lat},${lng}">Google Maps</a>
+		</div>`;
+	// The text comes from the CSV: never as HTML.
+	el.querySelector('strong').textContent = `${kind} #${id}`;
+	el.querySelector('.note').textContent = note || 'Sin nota';
+	el.querySelector('.date').textContent = `Capturado: ${formatDate(created_at) || 'sin fecha'}`;
+	return el;
+}
+
+
+// --- Filters ---
+
+const ofKind = () => markers.filter(m => $('#kind').value === ALL || m.point.kind === $('#kind').value);
+
+function fillSelect(select, values, allLabel) {
+	const counts = new Map();
+	for (const v of values) counts.set(v, (counts.get(v) ?? 0) + 1);
+	const names = [...counts.keys()].sort((a, b) => a.localeCompare(b, 'es'));
+	const previous = select.options.length ? select.value : ALL;  // '' is a valid value: no note
+	select.replaceChildren(
+		new Option(allLabel, ALL),
+		...names.map(v => new Option(`${v || 'Sin nota'} (${counts.get(v)})`, v))
+	);
+	select.value = counts.has(previous) ? previous : ALL;
+	return names;
+}
+
+function applyFilters() {
+	const note = $('#note').value;
+	const visible = ofKind().filter(m => note === ALL || m.point.note === note);
+	cluster.clearLayers();
+	cluster.addLayers(visible);
+	$('#count').textContent = `${visible.length.toLocaleString('es-MX')} ${visible.length === 1 ? 'punto' : 'puntos'}`;
+}
+
+// The notes offered are those of the selected kind.
+function onKindChange() {
+	fillSelect($('#note'), ofKind().map(m => m.point.note), 'Todas');
+	applyFilters();
+}
+$('#kind').addEventListener('change', onKindChange);
+$('#note').addEventListener('change', applyFilters);
+
+
+// --- Init ---
+
+loadPoints()
+	.then(points => {
+		markers = points.map(makeMarker);
+		kinds = fillSelect($('#kind'), points.map(p => p.kind), 'Todos');
+		onKindChange();
+		if (!points.length) return;
+		map.fitBounds(L.latLngBounds(points.map(p => [p.lat, p.lng])), { padding: [30, 30] });
+		const last = points.map(p => p.created_at).sort().at(-1);  // ISO in UTC: text order is date order
+		if (formatDate(last)) $('#updated').textContent = `Última captura: ${formatDate(last)}`;
+	})
+	.catch(err => {
+		$('#count').textContent = `No se pudieron cargar los puntos (${err.message})`;
+		$('#count').classList.add('error');
+	});
+</script>
+</body>
+</html>
