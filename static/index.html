@@ -11,6 +11,7 @@
 <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.4.1/dist/MarkerCluster.css">
 <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.4.1/dist/MarkerCluster.Default.css">
 <script src="https://unpkg.com/leaflet.markercluster@1.4.1/dist/leaflet.markercluster.js"></script>
+<script src="https://unpkg.com/h3-js@4.5.0/dist/h3-js.umd.js" integrity="sha384-btAksX4N/Qw1lEPyJQdtZC59TR3dvM7HgYngL8bCs7Dtysie9D3TiJ0GGFZBbXAy" crossorigin=""></script>
 
 <style>
 html, body, #map { height: 100%; margin: 0; }
@@ -23,6 +24,9 @@ body { font: 14px system-ui, sans-serif; color: #222; }
 #panel select { font: inherit; font-weight: 600; padding: 4px 6px; }
 #panel button { font: inherit; padding: 4px 8px; cursor: pointer; }
 #edit[aria-pressed="true"] { background: #0b6efd; border-color: #0b6efd; color: #fff; }
+#modes { display: flex; }
+#modes button + button { margin-left: -1px; }
+#modes button[aria-pressed="true"] { background: #333; border-color: #333; color: #fff; }
 
 #toast { position: absolute; bottom: 30px; left: 50%; transform: translateX(-50%); z-index: 1000;
 	padding: 8px 14px; border-radius: 8px; background: #222; color: #fff; }
@@ -36,7 +40,9 @@ body { font: 14px system-ui, sans-serif; color: #222; }
 .popup { display: grid; gap: 8px; min-width: 190px; }
 .popup input { font: inherit; padding: 5px; }
 .popup .row { display: flex; justify-content: space-between; align-items: center; }
-.popup button { color: #b3261e; background: none; border: 0; font: inherit; cursor: pointer; padding: 0; }
+.popup button { color: #0b57d0; background: none; border: 0; font: inherit; cursor: pointer; padding: 0; }
+.popup button.delete { color: #b3261e; }
+.popup button[aria-pressed="true"] { font-weight: 700; text-decoration: underline; }
 .tile { overflow: hidden; }
 .tile img { position: absolute; max-width: none; }
 
@@ -47,7 +53,12 @@ body { font: 14px system-ui, sans-serif; color: #222; }
 <div id="map"></div>
 <div id="panel">
 	<select id="kind" aria-label="Tipo de punto"></select>
-	<span id="count"></span>
+	<span id="count" title="Del tipo actual: puntos · zona revisada · tramos revisados (lo no concluyente no cuenta)"></span>
+	<div id="modes" role="group" aria-label="Modo">
+		<button data-mode="points" title="Capturar puntos (tecla 1)">Puntos</button>
+		<button data-mode="cells" title="Marcar zonas revisadas (tecla 2)">Zonas</button>
+		<button data-mode="lines" title="Trazar tramos revisados (tecla 3)">Tramos</button>
+	</div>
 	<button id="google" title="Abrir esta misma vista en Google Maps (tecla G)">Google Maps</button>
 	<button id="edit"></button>
 </div>
@@ -55,6 +66,7 @@ body { font: 14px system-ui, sans-serif; color: #222; }
 
 <script>
 const CAPTURE_ZOOM = 17;  // below this a click is not precise enough
+const REVIEW_ZOOM = 15;   // marking zones and stretches needs less precision
 const NEW_KIND = '\u0000new';
 const COLORS = ['#ffd600', '#00e5ff', '#ff4081', '#76ff03', '#ff9100', '#e040fb'];
 const $ = (sel) => document.querySelector(sel);
@@ -122,11 +134,17 @@ const map = L.map('map', {
 });
 L.control.layers(baseMaps, { 'Nombres de calles': labels }).addTo(map);
 L.control.scale({ imperial: false }).addTo(map);
+// Zones under the points; stretches over the zones.
+map.createPane('cells').style.zIndex = 350;
+map.createPane('lines').style.zIndex = 450;
+map.createPane('draft').style.zIndex = 460;
 
 function onViewChange() {
 	const { lat, lng } = map.getCenter();
 	localStorage.setItem('view', JSON.stringify({ center: [lat, lng], zoom: map.getZoom(), base: baseName }));
-	$('#map').classList.toggle('can-capture', editing && map.getZoom() >= CAPTURE_ZOOM);
+	const mode = activeMode();
+	$('#map').classList.toggle('can-capture', mode !== 'view' && map.getZoom() >= minZoom(mode));
+	drawGrid();
 }
 map.on('moveend', onViewChange);
 map.on('baselayerchange', (e) => { baseName = e.name; onViewChange(); });
@@ -135,7 +153,7 @@ map.on('baselayerchange', (e) => { baseName = e.name; onViewChange(); });
 // --- Server and messages ---
 
 async function api(method, path, body) {
-	const resp = await fetch(`/api/points${path}`, {
+	const resp = await fetch(path, {
 		method,
 		headers: { 'Content-Type': 'application/json' },
 		body: body && JSON.stringify(body)
@@ -145,13 +163,13 @@ async function api(method, path, body) {
 }
 
 let toastTimer;
-function toast(text, { error = false, undo = false } = {}) {
+function toast(text, { error = false, undo = false, ms = error ? 8000 : 4000 } = {}) {
 	$('#toast span').textContent = text;
 	$('#toast button').hidden = !undo;
 	$('#toast').classList.toggle('error', error);
 	$('#toast').hidden = false;
 	clearTimeout(toastTimer);
-	toastTimer = setTimeout(() => { $('#toast').hidden = true; }, error ? 8000 : 4000);
+	toastTimer = setTimeout(() => { $('#toast').hidden = true; }, ms);
 }
 const fail = (action, err) => toast(`No se pudo ${action}: ${err.message}`, { error: true });
 
@@ -173,7 +191,8 @@ function selectKind(name) {
 		...kinds.map(k => new Option(k, k, false, k === kind)),
 		new Option('+ Nuevo tipo…', NEW_KIND)
 	);
-	updateCount();
+	cancelDraft();
+	renderCoverage();
 }
 kindSelect.addEventListener('change', () => {
 	const name = kindSelect.value === NEW_KIND
@@ -190,10 +209,14 @@ const markers = new Map();  // id -> marker
 const captured = [];        // ids captured in this session, for undo
 const cluster = L.markerClusterGroup({ maxClusterRadius: 60, disableClusteringAtZoom: 16 }).addTo(map);
 
+const fmt = (x) => x.toLocaleString('es-MX', { maximumFractionDigits: 1 });
+
 function updateCount() {
-	let n = 0;
+	let n = 0, km2 = 0, km = 0;
 	for (const m of markers.values()) if (m.point.kind === kind) n++;
-	$('#count').textContent = `${n} guardados`;
+	for (const c of cells.values()) if (c.kind === kind && c.status === 'reviewed') km2 += h3.cellArea(c.cell, 'km2');
+	for (const l of lines.values()) if (l.kind === kind && l.status === 'reviewed') km += l.length_m / 1000;
+	$('#count').textContent = `${n} puntos · ${fmt(km2)} km² · ${fmt(km)} km`;
 }
 
 function makeMarker(point) {
@@ -224,7 +247,7 @@ function makeMarker(point) {
 async function update(marker, changes) {
 	const { lat, lng, note } = { ...marker.point, ...changes };
 	try {
-		marker.point = await api('PUT', `/${marker.point.id}`, { lat, lng, note });
+		marker.point = await api('PUT', `/api/points/${marker.point.id}`, { lat, lng, note });
 		return true;
 	} catch (err) {
 		fail('guardar el cambio', err);
@@ -234,7 +257,7 @@ async function update(marker, changes) {
 
 async function remove(id) {
 	try {
-		await api('DELETE', `/${id}`);
+		await api('DELETE', `/api/points/${id}`);
 	} catch (err) {
 		fail('borrar', err);
 		return false;
@@ -255,7 +278,7 @@ function popupContent(marker) {
 		<span>${lat.toFixed(6)}, ${lng.toFixed(6)}</span>
 		<div class="row">
 			<a target="_blank" rel="noopener" href="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${lat},${lng}">Street View</a>
-			${editing ? '<button type="button">Borrar</button>' : ''}
+			${editing ? '<button type="button" class="delete">Borrar</button>' : ''}
 		</div>`;
 	el.querySelector('strong').textContent = `${kind} #${id}`;
 	marker.noteInput = el.querySelector('input');
@@ -276,7 +299,8 @@ $('#toast button').addEventListener('click', undo);
 document.addEventListener('keydown', (e) => {
 	if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && !e.target.matches('input')) {
 		e.preventDefault();
-		undo();
+		if (draft) removeVertex();
+		else if (activeMode() === 'points') undo();
 	}
 });
 
@@ -291,16 +315,278 @@ map.on('popupclose', () => {
 });
 
 map.on('click', async (e) => {
-	if (popupJustClosed || !editing) return;
-	if (map.getZoom() < CAPTURE_ZOOM) { toast('Acércate más para capturar con precisión'); return; }
+	const mode = activeMode();
+	if (popupJustClosed || mode === 'view') return;
+	if (map.getZoom() < minZoom(mode)) {
+		toast(mode === 'points' ? 'Acércate más para capturar con precisión' : 'Acércate más para marcar zonas o tramos');
+		return;
+	}
+	if (mode === 'cells') return toggleCell(e.latlng);
+	if (mode === 'lines') return addVertex(e.latlng);
 	const { lat, lng } = e.latlng.wrap();
 	try {
-		const point = await api('POST', '', { kind, lat, lng, map: baseName, zoom: map.getZoom() });
+		const point = await api('POST', '/api/points', { kind, lat, lng, map: baseName, zoom: map.getZoom() });
 		cluster.addLayer(makeMarker(point));
 		captured.push(point.id);
 		updateCount();
 		toast(`${point.kind} #${point.id} guardado`, { undo: true });
 	} catch (err) { fail('guardar', err); }
+});
+
+
+// --- Coverage: zones and stretches already examined ---
+
+// Each kind has its own coverage: looking for topes is not looking for potholes.
+// No row means pending; "unclear" means the imagery did not allow a decision.
+const CELL_RES = 9;     // H3 cells of ~0.1 km², about one screen at zoom 19
+const STATUS_COLOR = { reviewed: '#00c853', unclear: '#ff9100' };
+const CELL_LABEL = { reviewed: 'revisada', unclear: 'no concluyente' };
+const LINE_LABEL = { reviewed: 'Revisado', unclear: 'No concluyente' };
+
+const cells = new Map();       // `${kind} ${cell}` -> row
+const lines = new Map();       // id -> row
+const cellShapes = new Map();  // cell -> polygon, current kind
+const lineShapes = new Map();  // id -> polyline, current kind
+const queuedCells = new Map();  // key -> { status: last one requested, done: promise }
+
+const cellRenderer = L.canvas({ pane: 'cells' });
+const cellLayer = L.layerGroup().addTo(map);
+const gridLayer = L.layerGroup().addTo(map);
+const lineLayer = L.layerGroup().addTo(map);
+const hoverCell = L.polygon([], { renderer: cellRenderer, interactive: false, color: '#fff', weight: 3, fill: false }).addTo(map);
+
+const cellKey = (k, cell) => `${k} ${cell}`;
+const minZoom = (mode) => mode === 'points' ? CAPTURE_ZOOM : REVIEW_ZOOM;
+
+function drawCell(row) {
+	cellShapes.get(row.cell)?.remove();
+	const shape = L.polygon(h3.cellToBoundary(row.cell), {
+		renderer: cellRenderer,
+		interactive: false,
+		color: STATUS_COLOR[row.status],
+		weight: row.status === 'unclear' ? 2 : 1,
+		dashArray: row.status === 'unclear' ? '6 4' : null,
+		fillOpacity: 0.25
+	}).addTo(cellLayer);
+	cellShapes.set(row.cell, shape);
+}
+
+// About 9 m wide at zoom 19, the width of a street.
+const lineWeight = () => Math.max(4, Math.min(40, 2 ** (map.getZoom() - 19) * 30));
+
+function drawLine(row) {
+	lineShapes.get(row.id)?.remove();
+	const shape = L.polyline(row.coordinates.map(([lng, lat]) => [lat, lng]), {
+		pane: 'lines',
+		interactive: activeMode() === 'lines',
+		color: STATUS_COLOR[row.status],
+		opacity: 0.55,
+		weight: lineWeight()
+	}).addTo(lineLayer);
+	shape.on('click', (e) => {
+		if (draft) return;  // while drawing, a click on another stretch adds a vertex
+		L.DomEvent.stopPropagation(e);
+		L.popup().setLatLng(e.latlng).setContent(linePopup(row)).openOn(map);
+	});
+	lineShapes.set(row.id, shape);
+}
+map.on('zoomend', () => lineShapes.forEach(s => s.setStyle({ weight: lineWeight() })));
+
+function renderCoverage() {
+	cellLayer.clearLayers();
+	lineLayer.clearLayers();
+	cellShapes.clear();
+	lineShapes.clear();
+	for (const c of cells.values()) if (c.kind === kind) drawCell(c);
+	for (const l of lines.values()) if (l.kind === kind) drawLine(l);
+	updateCount();
+}
+
+// Outline of the cells in view, only while marking zones.
+function drawGrid() {
+	gridLayer.clearLayers();
+	hoverCell.setLatLngs([]);
+	if (activeMode() !== 'cells' || map.getZoom() < REVIEW_ZOOM) return;
+	const b = map.getBounds().pad(0.2);
+	const ring = [[b.getNorth(), b.getWest()], [b.getNorth(), b.getEast()], [b.getSouth(), b.getEast()], [b.getSouth(), b.getWest()]];
+	L.polygon(h3.polygonToCells(ring, CELL_RES).map(c => h3.cellToBoundary(c)), {
+		renderer: cellRenderer, interactive: false, color: '#fff', weight: 1, opacity: 0.5, fill: false
+	}).addTo(gridLayer);
+}
+
+let hovered = null;
+map.on('mousemove', (e) => {
+	if (draft) guideLine.setLatLngs([draft.at(-1), e.latlng]);
+	if (activeMode() !== 'cells' || map.getZoom() < REVIEW_ZOOM) return;
+	const cell = h3.latLngToCell(e.latlng.lat, e.latlng.lng, CELL_RES);
+	if (cell !== hovered) hoverCell.setLatLngs(h3.cellToBoundary(hovered = cell));
+});
+map.on('mouseout', () => { hovered = null; hoverCell.setLatLngs([]); });
+
+// Pending -> reviewed -> unclear -> pending. Quick clicks on one cell are queued, so each
+// one advances a step from the one before, even before the server has answered.
+function toggleCell(latlng) {
+	const cell = h3.latLngToCell(latlng.lat, latlng.lng, CELL_RES);
+	const key = cellKey(kind, cell);
+	const queued = queuedCells.get(key);
+	const current = queued ? queued.status : cells.get(key)?.status ?? null;
+	const status = current === null ? 'reviewed' : current === 'reviewed' ? 'unclear' : null;
+	const entry = { status };
+	entry.done = (queued?.done ?? Promise.resolve()).then(() => saveCell(kind, cell, status));
+	queuedCells.set(key, entry);
+	entry.done.then(() => { if (queuedCells.get(key) === entry) queuedCells.delete(key); });
+}
+
+async function saveCell(cellKind, cell, status) {
+	const key = cellKey(cellKind, cell);
+	try {
+		const row = await api('PUT', '/api/coverage/cells', { kind: cellKind, cell, status, map: baseName });
+		if (row) cells.set(key, row);
+		else cells.delete(key);
+		if (cellKind === kind) {
+			if (row) drawCell(row);
+			else { cellShapes.get(cell)?.remove(); cellShapes.delete(cell); }
+		}
+		updateCount();
+		toast(`Zona ${status ? CELL_LABEL[status] : 'pendiente'}`);
+	} catch (err) {
+		fail('guardar la zona', err);
+	}
+}
+
+
+// --- Stretches: drawn by hand, vertex by vertex ---
+
+let draft = null;  // [latlng] while drawing
+const draftLine = L.polyline([], { pane: 'draft', interactive: false, color: '#fff', weight: 3, dashArray: '8 6' }).addTo(map);
+const guideLine = L.polyline([], { pane: 'draft', interactive: false, color: '#fff', weight: 2, opacity: 0.7, dashArray: '2 6' }).addTo(map);
+
+function addVertex(latlng) {
+	if (!draft) {
+		draft = [];
+		toast('Enter o doble clic termina el tramo · Esc cancela · Retroceso quita el último punto', { ms: 6000 });
+	}
+	draft.push(latlng);
+	draftLine.setLatLngs(draft);
+}
+
+function removeVertex() {
+	draft.pop();
+	if (!draft.length) return cancelDraft();
+	draftLine.setLatLngs(draft);
+	guideLine.setLatLngs([]);
+}
+
+function cancelDraft() {
+	draft = null;
+	draftLine.setLatLngs([]);
+	guideLine.setLatLngs([]);
+}
+
+async function finishDraft() {
+	// A double click also adds its two clicks: drop vertices on top of the previous one.
+	const px = (p) => map.latLngToContainerPoint(p);
+	const vertices = draft.filter((p, i) => i === 0 || px(p).distanceTo(px(draft[i - 1])) > 3);
+	if (vertices.length < 2) {
+		draft = vertices;
+		draftLine.setLatLngs(draft);
+		toast('Marca al menos dos puntos del tramo');
+		return;
+	}
+	try {
+		const coordinates = vertices.map(p => { const { lat, lng } = p.wrap(); return [lng, lat]; });
+		const row = await api('POST', '/api/coverage/lines', { kind, coordinates, map: baseName });
+		lines.set(row.id, row);
+		cancelDraft();
+		drawLine(row);
+		updateCount();
+		toast(`Tramo #${row.id} guardado: ${fmt(row.length_m / 1000)} km`);
+	} catch (err) { fail('guardar el tramo', err); }  // the draft stays, to try again
+}
+map.on('dblclick', () => { if (draft && activeMode() === 'lines') finishDraft(); });
+
+function linePopup(row) {
+	const el = L.DomUtil.create('div', 'popup');
+	el.innerHTML = `
+		<strong></strong>
+		<span></span>
+		<div class="row">
+			<span><button type="button" data-status="reviewed">Revisado</button> · <button type="button" data-status="unclear">No concluyente</button></span>
+			<button type="button" class="delete">Borrar</button>
+		</div>`;
+	el.querySelector('strong').textContent = `Tramo #${row.id} · ${fmt(row.length_m / 1000)} km`;
+	el.querySelector('span').textContent = `${LINE_LABEL[row.status]} el ${row.reviewed_at.slice(0, 10)} sobre ${row.map}`;
+	for (const button of el.querySelectorAll('[data-status]')) {
+		button.setAttribute('aria-pressed', button.dataset.status === row.status);
+		button.addEventListener('click', () => setLineStatus(row, button.dataset.status));
+	}
+	el.querySelector('.delete').addEventListener('click', () => deleteLine(row));
+	return el;
+}
+
+async function setLineStatus(row, status) {
+	try {
+		const updated = await api('PUT', `/api/coverage/lines/${row.id}`, { status, map: baseName });
+		lines.set(updated.id, updated);
+		map.closePopup();
+		drawLine(updated);
+		updateCount();
+		toast(`Tramo #${updated.id}: ${LINE_LABEL[status].toLowerCase()}`);
+	} catch (err) { fail('guardar el tramo', err); }
+}
+
+async function deleteLine(row) {
+	try {
+		await api('DELETE', `/api/coverage/lines/${row.id}`);
+	} catch (err) {
+		fail('borrar el tramo', err);
+		return;
+	}
+	lines.delete(row.id);
+	map.closePopup();
+	lineShapes.get(row.id)?.remove();
+	lineShapes.delete(row.id);
+	updateCount();
+	toast('Tramo borrado');
+}
+
+
+// --- Modes ---
+
+const MODES = ['points', 'cells', 'lines'];
+const MODE_HELP = {
+	points: 'Puntos: clic para guardar un punto',
+	cells: 'Zonas: clic en una celda para marcarla revisada (verde), no concluyente (naranja) o pendiente',
+	lines: 'Tramos: clic a lo largo de la calle para trazar lo que ya revisaste'
+};
+let mode = MODES.includes(localStorage.getItem('mode')) ? localStorage.getItem('mode') : 'points';
+const activeMode = () => editing ? mode : 'view';
+
+function applyMode() {
+	cancelDraft();
+	for (const button of document.querySelectorAll('#modes button')) {
+		button.setAttribute('aria-pressed', button.dataset.mode === mode);
+		button.disabled = !editing;
+	}
+	renderCoverage();  // stretches are clickable only while in their mode
+	onViewChange();
+}
+
+function setMode(next) {
+	mode = next;
+	localStorage.setItem('mode', next);
+	applyMode();
+	toast(MODE_HELP[next], { ms: 6000 });
+}
+for (const button of document.querySelectorAll('#modes button')) {
+	button.addEventListener('click', () => { setMode(button.dataset.mode); button.blur(); });
+}
+document.addEventListener('keydown', (e) => {
+	if (e.ctrlKey || e.metaKey || e.altKey || e.target.matches('input, select')) return;
+	if (editing && ['1', '2', '3'].includes(e.key)) setMode(MODES[e.key - 1]);
+	else if (draft && e.key === 'Enter') { e.preventDefault(); finishDraft(); }
+	else if (draft && e.key === 'Escape') cancelDraft();
+	else if (draft && e.key === 'Backspace') { e.preventDefault(); removeVertex(); }
 });
 
 
@@ -325,7 +611,7 @@ document.addEventListener('keydown', (e) => {
 
 // --- Edit mode ---
 
-// When off, the map is read-only: no capture, dragging, notes or deleting.
+// When off, the map is read-only: no capture, dragging, notes, deleting or coverage changes.
 let editing = localStorage.getItem('editing') !== 'false';
 
 function setDraggable(marker) {
@@ -340,9 +626,9 @@ function setEditing(on) {
 	button.setAttribute('aria-pressed', on);
 	map.closePopup();
 	markers.forEach(setDraggable);
-	onViewChange();
+	applyMode();
 }
-$('#edit').addEventListener('click', () => setEditing(!editing));
+$('#edit').addEventListener('click', () => { setEditing(!editing); $('#edit').blur(); });
 
 
 // --- Init ---
@@ -350,12 +636,19 @@ $('#edit').addEventListener('click', () => setEditing(!editing));
 addKind('tope');
 selectKind(kind);
 setEditing(editing);
-api('GET', '')
+api('GET', '/api/points')
 	.then(points => {
 		cluster.addLayers(points.filter(p => !markers.has(p.id)).map(makeMarker));
 		selectKind(kind);
 	})
 	.catch(err => fail('cargar los puntos', err));
+api('GET', '/api/coverage')
+	.then(({ cells: cellRows, lines: lineRows }) => {
+		for (const c of cellRows) { addKind(c.kind); cells.set(cellKey(c.kind, c.cell), c); }
+		for (const l of lineRows) { addKind(l.kind); lines.set(l.id, l); }
+		selectKind(kind);
+	})
+	.catch(err => fail('cargar las zonas revisadas', err));
 </script>
 </body>
 </html>
